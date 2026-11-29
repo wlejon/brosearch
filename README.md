@@ -11,7 +11,7 @@ In the [Bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md
 brosearch sits in the terminal and engine layer:
 - [bropty](https://github.com/wlejon/bropty) uses it for linear-time regex scrollback search;
 - [brokeys](https://github.com/wlejon/brokeys) uses its automaton engine for regex `when` evaluation;
-- [bro](https://github.com/wlejon/bro) links it under `BRO_WITH_TERMINAL` and `BRO_WITH_KEYS` to power launcher, file manager, and terminal search.
+- [bro](https://github.com/wlejon/bro) links it to power launcher, file manager, and terminal search.
 
 The bar is strict agreement with reference tools, validated by extensive differential suites:
 - **fuzzy** = `fzf --filter`
