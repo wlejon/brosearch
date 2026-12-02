@@ -22,7 +22,6 @@ if(MSVC)
         $<$<COMPILE_LANGUAGE:CXX>:/MP>
         $<$<COMPILE_LANGUAGE:CXX>:/permissive->
         $<$<COMPILE_LANGUAGE:CXX>:/utf-8>
-        $<$<COMPILE_LANGUAGE:CXX>:/W4>
         $<$<COMPILE_LANGUAGE:CXX>:/Zc:__cplusplus>
     )
     # The CRT stays CMake's default, the DLL one (/MD, /MDd), as in bro. The
@@ -30,8 +29,6 @@ if(MSVC)
     # side of that boundary are freed on the other: with the static CRT every
     # module has its own heap, so that is a cross-heap free (in Debug, the
     # CRT's __acrt_first_block == header assert).
-else()
-    add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
 find_package(Threads REQUIRED)
@@ -56,6 +53,15 @@ if(BROSEARCH_COVERAGE AND PROJECT_IS_TOP_LEVEL)
     # Placed after bro_dependency() so brass and bronze are not instrumented.
     add_compile_options(--coverage -fprofile-update=atomic -O0 -g -UNDEBUG)
     add_link_options(--coverage)
+endif()
+
+# Warnings for brosearch's own code, set after bro_dependency() so brass and
+# bronze build with their own (bronze's -Werror would make -Wpedantic's
+# __int128 warnings errors).
+if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/W4>)
+else()
+    add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
 
 # Sources are grouped by module directory under src/ (fuzzy, ignore, walk, regex, grep, core).
