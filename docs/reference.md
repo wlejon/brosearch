@@ -15,6 +15,8 @@ All public APIs live in namespace `bro::search`, accessible via the umbrella hea
 | `regex.h` | `Regex`, `RegexOptions`, `Match` |
 | `grep.h` | `Grep`, `detect_urls`, `detect_git_hashes` |
 | `cancellation_token.h` | `CancellationSource`, `CancellationToken` (accepted by all long-running searches) |
+| `version.h` | Version macros (`BROSEARCH_VERSION_*`) and runtime version query helpers |
+| `api.h` | Bronze JavaScript API registration entry point for `bro.search` (`brosearch_api` target) |
 
 ## Fuzzy Matching (`fuzzy.h`, `fuzzy_index.h`)
 
@@ -40,7 +42,7 @@ Targets agreement with `rg --files`, `git ls-files`, and `git check-ignore`:
 
 ## Linear-Time Regex Engine (`src/regex/`)
 
-brosearch implements a self-contained, linear-time regular expression engine with Rust `regex` / ripgrep syntax and zero third-party dependencies:
+brosearch implements a linear-time regular expression engine with Rust `regex` / ripgrep syntax and a `brass`-backed DFA JIT (`src/regex/dfa_jit.cpp`):
 
 - **HIR compilation**: Unicode simple case folding, `\w`, `\d`, `\s`, general categories, scripts, and script extensions (`\p{Greek}`, `\p{scx=Hira}`).
 - **Byte Thompson NFA**: Compiles UTF-8 byte ranges into both forward and reverse NFA programs.
@@ -77,19 +79,20 @@ Platform support is verified in CI across GCC, Clang, and MSVC:
 
 ## Building & Dependency Details
 
-The core `brosearch` static library has zero external dependencies beyond the C++20 standard library and threads. Its optional JavaScript binding (`BROSEARCH_ENABLE_API`, enabled when top-level) requires [bronze](https://github.com/wlejon/bronze) and, through it, [brass](https://github.com/wlejon/brass).
+The core `brosearch` static library links [brass](https://github.com/wlejon/brass) (`PRIVATE`, for `src/regex/dfa_jit.cpp`), `Threads::Threads`, and system `iconv` on macOS (for `UTF-8-MAC` precomposition). Its optional Bronze JavaScript binding (`brosearch_api`, controlled by `BROSEARCH_ENABLE_API`, `ON` when top-level) additionally links [bronze](https://github.com/wlejon/bronze) (`bronze_runtime_shared`).
 
 There are no git submodules; CMake resolves dependencies via `cmake/bro_deps.cmake` in order:
 
 1. An existing target in a parent superbuild.
 2. A sibling working tree at `../<name>` (or `-DFETCHCONTENT_SOURCE_DIR_<NAME>=<path>`).
-3. The commit pinned in `CMakeLists.txt`, fetched from GitHub at configure time.
+3. The head of the sibling's `main` branch, fetched from GitHub at configure time.
 
 ### CMake options & build targets
 
-- **Targets**: `brosearch` static library (`brosearch::brosearch` / `brosearch`) and `brosearch_cli` executable (binary named `brosearch`).
-- `BROSEARCH_BUILD_TESTS`: Build the ctest suite (default `ON` top-level, `OFF` embedded).
-- `BROSEARCH_BUILD_TOOLS`: Build the `brosearch` CLI executable (default `ON` top-level, `OFF` embedded).
+- **Targets**: `brosearch` static library (`brosearch::brosearch`), `brosearch_api` static library (when `BROSEARCH_ENABLE_API=ON`), `brosearch-cli` executable, and `EXCLUDE_FROM_ALL` offline generators `gen_unicode` and `gen_fuzzy_unicode`.
+- `BROSEARCH_BUILD_TESTS`: Build the ctest suite (default `ON`).
+- `BROSEARCH_BUILD_TOOLS`: Build `brosearch-cli` and define `gen_unicode` / `gen_fuzzy_unicode` (default `ON`).
+- `BROSEARCH_ENABLE_API`: Build `brosearch_api` Bronze JS bindings (default `ON` top-level, `OFF` embedded).
 - `BROSEARCH_COVERAGE`: Build with gcov coverage instrumentation on GCC/Clang (default `OFF`).
 
 ## Test Suite & Differential Oracles
@@ -105,6 +108,7 @@ Every test is a real ctest executable that verifies invariants in Release builds
 | `fuzzy_index` | Incremental item store concurrency, prefix match cache reuse, streaming additions |
 | `regex` | HIR compilation, DFA look-around transitions, PikeVM fallback, Unicode 16 character classes |
 | `grep` | Line search, context lines, multiline patterns, binary detection, BOM handling |
+| `brosearch_test_api`, `brosearch_test_api_gc_stress` | Bronze JS binding (`bro.search`) tests and GC stress/poison pass (when `BROSEARCH_ENABLE_API=ON` and `BRASS_HOST_BACKEND` is available) |
 
 ### Bundled fixtures & CI skips
 

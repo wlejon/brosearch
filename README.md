@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/wlejon/brosearch/actions/workflows/ci.yml/badge.svg)](https://github.com/wlejon/brosearch/actions/workflows/ci.yml)
 
-Standalone C++20 search library for fuzzy matching, gitignore-aware file finding, linear-time regex, and content grep. Depends only on the C++20 standard library and threads; everything lives in `bro::search` behind `<brosearch/search.h>`.
+Standalone C++20 search library for fuzzy matching, gitignore-aware file finding, linear-time regex, and content grep. Links [brass](https://github.com/wlejon/brass) for DFA JIT compilation (plus system `iconv` on macOS for `UTF-8-MAC` precomposition); everything lives in `bro::search` behind `<brosearch/search.h>`.
 
-Part of the [Bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md): powers scrollback regex in [bropty](https://github.com/wlejon/bropty), regex `when` rules in [brokeys](https://github.com/wlejon/brokeys), and search in [bro](https://github.com/wlejon/bro).
+Part of the [Bro ecosystem](https://github.com/wlejon/bro/blob/main/docs/ecosystem.md): powers scrollback regex in [bropty](https://github.com/wlejon/bropty) and `bro.search` in [bro](https://github.com/wlejon/bro).
 
 Validated by differential test suites against `fzf --filter` (fuzzy), `rg --files` / `git check-ignore` (finder), and `rg` (grep).
 
@@ -46,13 +46,13 @@ int main() {
 
 - **fzf-parity fuzzy matching**: v2 scoring with v1 fallback, extended query syntax (`'exact ^prefix suffix$ !not a|b`), smart case, diacritic folding, and `FuzzyIndex` for concurrent incremental streaming.
 - **Ignore-aware parallel walker**: Honors `.gitignore`, `.ignore`, `.rgignore`, `.git/info/exclude`, global/parent excludes, and `-g` overrides with git or ripgrep (`IgnoreDialect::Rg`) semantics.
-- **Zero-dep linear-time regex**: Built-in HIR compiler, byte Thompson NFA, lazy DFA with look-around context, PikeVM fallback, SIMD literal prefilters, and Unicode 16 character classes.
+- **Linear-time regex with DFA JIT**: Built-in HIR compiler, byte Thompson NFA, lazy DFA with look-around context and `brass`-compiled JIT fast path (`src/regex/dfa_jit.cpp`), PikeVM fallback, SIMD literal prefilters, and Unicode 16 character classes.
 - **ripgrep-compatible grep**: Fixed strings, smart/insensitive case, `-w`/`-x`, invert, context lines, `-U` multiline, UTF-8/UTF-16 BOM decoding, binary detection, and `detect_urls` / `detect_git_hashes`.
 - **Cross-platform & cancellable**: Verified in CI on Linux (GCC/Clang), Windows (MSVC), and macOS (Apple Clang, including `UTF-8-MAC` precomposition), with `CancellationToken` across all long-running searches.
 
 ## Building
 
-Builds the `brosearch` static library (`brosearch::brosearch`) and `brosearch_cli` executable (`brosearch`). There are no git submodules; the core library has zero external dependencies.
+Builds the `brosearch` static library (`brosearch::brosearch`), `brosearch-cli` executable, and (when `BROSEARCH_ENABLE_API=ON`) the `brosearch_api` Bronze JavaScript binding. There are no git submodules; CMake resolves [brass](https://github.com/wlejon/brass) (always required for DFA JIT) and optional [bronze](https://github.com/wlejon/bronze) via `cmake/bro_deps.cmake`. On macOS, `brosearch` also links system `iconv`.
 
 ```bash
 # Linux / macOS (Ninja)
@@ -76,11 +76,10 @@ target_link_libraries(my_tool PRIVATE brosearch::brosearch)
 ```
 
 CMake options:
-- `BROSEARCH_BUILD_TESTS`: Build the ctest suite (`ON` top-level, `OFF` embedded).
-- `BROSEARCH_BUILD_TOOLS`: Build the `brosearch` CLI (`ON` top-level, `OFF` embedded).
+- `BROSEARCH_BUILD_TESTS`: Build the ctest suite (`ON` by default; pass `-DBROSEARCH_BUILD_TESTS=OFF` when embedding without tests).
+- `BROSEARCH_BUILD_TOOLS`: Build `brosearch-cli` and define `EXCLUDE_FROM_ALL` Unicode generators `gen_unicode` / `gen_fuzzy_unicode` (`ON` by default).
+- `BROSEARCH_ENABLE_API`: Build the `brosearch_api` Bronze JavaScript binding (`ON` top-level, `OFF` embedded).
 - `BROSEARCH_COVERAGE`: Enable gcov coverage on GCC/Clang (`OFF`).
-
-Optional JavaScript bindings (`BROSEARCH_ENABLE_API`, `ON` when top-level) resolve [bronze](https://github.com/wlejon/bronze) and [brass](https://github.com/wlejon/brass) via `cmake/bro_deps.cmake`.
 
 ## Documentation
 
