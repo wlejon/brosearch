@@ -20,24 +20,23 @@ int main() {
     // 1. Fuzzy matching (fzf v2 algorithm)
     FuzzyQuery query("doc");
     FuzzyMatch match;
-    if (query.match("document_parser.cpp", match)) {
+    if (query.match("document_parser.cpp", &match)) {
         std::cout << "Fuzzy score: " << match.score << "\n";
     }
 
     // 2. Linear-time regex search
-    Regex re("fn\\s+[a-z_]+", RegexOptions::Default);
+    auto re = Regex::compile("fn\\s+[a-z_]+");
     std::string text = "fn parse_tokens() -> bool";
-    Match m;
-    if (re.find(text, m)) {
-        std::cout << "Match: " << text.substr(m.start, m.length()) << "\n";
+    if (auto m = re->find(text)) {
+        std::cout << "Match: " << text.substr(m->start, m->end - m->start) << "\n";
     }
 
     // 3. Parallel directory walking with .gitignore support
     WalkOptions opts;
-    opts.threads = 4;
+    opts.threads = 1;
     walk(".", opts, [](const WalkEntry& entry) {
-        if (!entry.is_dir) std::cout << entry.path << "\n";
-        return WalkAction::Continue;
+        if (entry.type == EntryType::File) std::cout << entry.rel_path << "\n";
+        return true;
     });
 }
 ```
