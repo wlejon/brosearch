@@ -247,6 +247,8 @@ struct SharedDfaJitKernels {
 
         brass::codegen::KernelOptions kopts;
         kopts.enable_optimizations = true;
+        kopts.enable_smt_guard_elim = false; // already run in optimizeMirModule
+        kopts.enable_superopt = false;       // already run in optimizeMirModule
         kopts.enable_unroll = false;
         kopts.enable_vectorize = false;
         jit = std::make_unique<brass::codegen::KernelJit>(kopts);

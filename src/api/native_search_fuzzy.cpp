@@ -1,4 +1,5 @@
 #include "host_search_internal.h"
+#include "embed/embed_bind.h"
 
 namespace brosearch::api {
 
@@ -270,12 +271,6 @@ static void decorateFuzzyIndex(ObjectBuilder& b) {
         return outArr.get();
     });
 
-    b.accessor("size", [](Value self, std::span<const Value>) -> Value {
-        auto* idx = unwrapIndex(self);
-        if (!idx) return ev::fromDouble(0);
-        return ev::fromDouble(static_cast<double>(idx->size()));
-    });
-
     b.def("item", 1, [](Value self, std::span<const Value> args) -> Value {
         auto* idx = unwrapIndex(self);
         if (!idx || args.empty()) return ev::undefined();
@@ -307,7 +302,11 @@ static void decorateFuzzyIndex(ObjectBuilder& b) {
 }
 
 void installFuzzy(ObjectBuilder& searchObj) {
-    g_fuzzyIndexClass.install("FuzzyIndex", 2, js_FuzzyIndex_ctor, decorateFuzzyIndex);
+    ev::bindClass<bro::search::FuzzyIndex, &g_fuzzyIndexClass>(g_fuzzyIndexClass, "FuzzyIndex")
+        .rawCtor(2, js_FuzzyIndex_ctor)
+        .prop<&bro::search::FuzzyIndex::size>("size")
+        .decorate(decorateFuzzyIndex)
+        .install();
 
     searchObj.def("fuzzy", 3, js_fuzzy);
     searchObj.def("fuzzyMatch", 3, js_fuzzyMatch);

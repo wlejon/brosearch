@@ -79,7 +79,6 @@ target_include_directories(brosearch
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-        ${brass_SOURCE_DIR}/include
 )
 target_link_libraries(brosearch PUBLIC Threads::Threads PRIVATE brass)
 if(APPLE)
