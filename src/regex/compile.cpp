@@ -146,7 +146,7 @@ public:
     }
 
     uint32_t emit(const Inst& in) {
-        if (p_.insts.size() + p_.trans.size() >= limit_) throw SizeLimitExceeded{};
+        if (p_.insts.size() + p_.trans.size() + p_.alts.size() >= limit_) throw SizeLimitExceeded{};
         p_.insts.push_back(in);
         return static_cast<uint32_t>(p_.insts.size() - 1);
     }
@@ -220,7 +220,11 @@ private:
                 n = u;
             }
         }
-        for (uint32_t k = 0; k < h.min; ++k) n = compile(sub, n);
+        for (uint32_t k = 0; k < h.min; ++k) {
+            uint32_t prev = n;
+            n = compile(sub, n);
+            if (n == prev) break;  // sub emits no instructions (e.g. empty group/alt)
+        }
         return n;
     }
 

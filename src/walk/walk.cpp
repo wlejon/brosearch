@@ -46,7 +46,7 @@ public:
 
 private:
     bool cancelled() const {
-        return stop_.load(std::memory_order_relaxed) || (token_ && token_->is_cancelled());
+        return stop_.load(std::memory_order_acquire) || (token_ && token_->is_cancelled());
     }
     std::shared_ptr<const DirNode> build_abs_parents(const fs::path& abs_root);
     void load_dir_files(DirNode& node, const NativeString& dir, bool has_gitignore, bool has_ignore,
@@ -136,7 +136,7 @@ bool Walker::emit(std::string_view rel, EntryType type, size_t depth, const Nati
     e.type = type;
     e.depth = depth;
     if (!cb_(e)) {
-        stop_.store(true, std::memory_order_relaxed);
+        stop_.store(true, std::memory_order_release);
         return false;
     }
     return true;
@@ -253,8 +253,8 @@ void Walker::worker() {
         Task task;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_.wait(lk, [&] { return !stack_.empty() || pending_ == 0 || stop_.load(std::memory_order_relaxed); });
-            if (stop_.load(std::memory_order_relaxed) || stack_.empty()) {
+            cv_.wait(lk, [&] { return !stack_.empty() || pending_ == 0 || stop_.load(std::memory_order_acquire); });
+            if (stop_.load(std::memory_order_acquire) || stack_.empty()) {
                 cv_.notify_all();
                 return;
             }
@@ -263,7 +263,7 @@ void Walker::worker() {
         }
         out.clear();
         if (!cancelled()) process(task, entries, out);
-        if (token_ && token_->is_cancelled()) stop_.store(true, std::memory_order_relaxed);
+        if (token_ && token_->is_cancelled()) stop_.store(true, std::memory_order_release);
         bool done;
         {
             std::lock_guard<std::mutex> lk(mu_);
@@ -273,7 +273,7 @@ void Walker::worker() {
             --pending_;
             done = pending_ == 0;
         }
-        if (done || stop_.load(std::memory_order_relaxed) || out.size() > 1) cv_.notify_all();
+        if (done || stop_.load(std::memory_order_acquire) || out.size() > 1) cv_.notify_all();
         else if (!out.empty()) cv_.notify_one();
     }
 }

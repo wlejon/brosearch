@@ -26,6 +26,7 @@ set(BROSEARCH_TEST_SUITES
     fuzzy_index
     regex
     grep
+    hardening
 )
 
 foreach(suite IN LISTS BROSEARCH_TEST_SUITES)
