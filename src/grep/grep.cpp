@@ -107,7 +107,7 @@ bool read_whole(const std::filesystem::path& p, uint64_t max_size, ReadBuffer& o
 #ifdef _WIN32
     const int fd = _wopen(p.c_str(), _O_RDONLY | _O_BINARY | _O_NOINHERIT);
 #else
-    const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+    const int fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
 #endif
     if (fd < 0) {
         err = "cannot open file";
@@ -116,17 +116,35 @@ bool read_whole(const std::filesystem::path& p, uint64_t max_size, ReadBuffer& o
     uint64_t size = 0;
 #ifdef _WIN32
     struct _stat64 st;
-    if (_fstat64(fd, &st) == 0) size = static_cast<uint64_t>(st.st_size);
+    if (_fstat64(fd, &st) != 0) {
+        _close(fd);
+        err = "cannot stat file";
+        return false;
+    }
+    if ((st.st_mode & _S_IFMT) != _S_IFREG) {
+        _close(fd);
+        skipped = true;
+        return true;
+    }
+    size = static_cast<uint64_t>(st.st_size);
 #else
     struct stat st;
-    if (fstat(fd, &st) == 0) {
-        if (S_ISDIR(st.st_mode)) {
-            ::close(fd);
-            err = "is a directory";
-            return false;
-        }
-        size = static_cast<uint64_t>(st.st_size);
+    if (fstat(fd, &st) != 0) {
+        ::close(fd);
+        err = "cannot stat file";
+        return false;
     }
+    if (S_ISDIR(st.st_mode)) {
+        ::close(fd);
+        err = "is a directory";
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        ::close(fd);
+        skipped = true;
+        return true;
+    }
+    size = static_cast<uint64_t>(st.st_size);
 #endif
     if (max_size && size > max_size) {
 #ifdef _WIN32
@@ -137,14 +155,24 @@ bool read_whole(const std::filesystem::path& p, uint64_t max_size, ReadBuffer& o
         skipped = true;
         return true;
     }
-    // Size from stat is a hint (special files report 0, files may grow); read until EOF. The
-    // slack lets the final zero-length read (and modest growth) land without reallocating.
+    // Size from stat is a hint (files may grow); read until EOF while enforcing max_size.
     bool bad = false;
-    out.reserve(static_cast<size_t>(size) + 65536);
+    const size_t init_cap =
+        static_cast<size_t>(std::min<uint64_t>(size, max_size ? max_size : (uint64_t(1) << 28)));
+    out.reserve(init_cap + 65536);
     for (;;) {
+        if (max_size && out.size() > max_size) {
+            skipped = true;
+            out.clear();
+            break;
+        }
         if (out.capacity() - out.size() < 4096) out.reserve(std::max<size_t>(65536, out.size()));
         char* dst = out.reserve(0);
-        const size_t room = std::min<size_t>(out.capacity() - out.size(), size_t(1) << 30);
+        size_t room = std::min<size_t>(out.capacity() - out.size(), size_t(1) << 30);
+        if (max_size) {
+            const uint64_t allow = (max_size - out.size()) + 1;
+            room = static_cast<size_t>(std::min<uint64_t>(room, allow));
+        }
 #ifdef _WIN32
         const int n = _read(fd, dst, static_cast<unsigned>(room));
 #else
@@ -159,6 +187,11 @@ bool read_whole(const std::filesystem::path& p, uint64_t max_size, ReadBuffer& o
         }
         if (n == 0) break;
         out.commit(static_cast<size_t>(n));
+        if (max_size && out.size() > max_size) {
+            skipped = true;
+            out.clear();
+            break;
+        }
     }
 #ifdef _WIN32
     _close(fd);

@@ -167,7 +167,7 @@ static bro::search::GrepOptions parseGrepOptions(Value optVal) {
     Value mfsVal = ev::getProperty(opt.get(), "maxFilesize");
     if (ev::isNumber(mfsVal)) {
         double d = ev::toDouble(mfsVal);
-        if (d > 0) o.max_filesize = static_cast<uint64_t>(d);
+        if (std::isfinite(d) && d > 0) o.max_filesize = static_cast<uint64_t>(d);
     }
 
     return o;
@@ -202,25 +202,19 @@ static bro::search::WalkOptions parseGrepWalkOptions(Value optVal) {
     if (ev::isString(fpVal)) {
         w.globs.push_back(ev::toUtf8(fpVal));
     } else if (ev::isObject(fpVal)) {
-        Value lenVal = ev::getProperty(fpVal, "length");
-        if (ev::isNumber(lenVal)) {
-            uint32_t n = static_cast<uint32_t>(ev::toDouble(lenVal));
-            for (uint32_t i = 0; i < n; ++i) {
-                Value elem = ev::getElement(fpVal, i);
-                if (ev::isString(elem)) w.globs.push_back(ev::toUtf8(elem));
-            }
+        uint32_t n = readArrayLength(fpVal, kMaxGlobs);
+        for (uint32_t i = 0; i < n; ++i) {
+            Value elem = ev::getElement(fpVal, i);
+            if (ev::isString(elem)) w.globs.push_back(ev::toUtf8(elem));
         }
     }
 
     ev::Local globsVal(scope, ev::getProperty(opt.get(), "globs"));
     if (ev::isObject(globsVal)) {
-        Value lenVal = ev::getProperty(globsVal, "length");
-        if (ev::isNumber(lenVal)) {
-            uint32_t n = static_cast<uint32_t>(ev::toDouble(lenVal));
-            for (uint32_t i = 0; i < n; ++i) {
-                Value elem = ev::getElement(globsVal, i);
-                if (ev::isString(elem)) w.globs.push_back(ev::toUtf8(elem));
-            }
+        uint32_t n = readArrayLength(globsVal, kMaxGlobs);
+        for (uint32_t i = 0; i < n; ++i) {
+            Value elem = ev::getElement(globsVal, i);
+            if (ev::isString(elem)) w.globs.push_back(ev::toUtf8(elem));
         }
     }
 
@@ -229,11 +223,16 @@ static bro::search::WalkOptions parseGrepWalkOptions(Value optVal) {
 
 static void executeGrep(const std::filesystem::path& root,
                         std::shared_ptr<const bro::search::Grep> grep,
-                        const bro::search::WalkOptions& walk_opts,
+                        bro::search::WalkOptions walk_opts,
                         size_t max_results,
+                        bool gate_active,
                         const bro::search::CancellationToken* token,
                         std::vector<AsyncJob::Hit>& out_hits,
                         const std::function<void(const AsyncJob::Hit&)>& on_hit = nullptr) {
+    if (gate_active) {
+        if (!pathAllowedWithoutAsking(root, PathAccess::Read)) return;
+        walk_opts.follow_symlinks = false;
+    }
     std::error_code ec;
     bool is_file = std::filesystem::is_regular_file(root, ec);
     std::mutex mu;
@@ -255,6 +254,11 @@ static void executeGrep(const std::filesystem::path& root,
     } else {
         auto file_sink = [&](const bro::search::GrepFileResult& fr) -> bool {
             if (token && token->is_cancelled()) return false;
+            if (gate_active) {
+                std::filesystem::path full =
+                    root / std::filesystem::path(std::u8string(fr.path.begin(), fr.path.end()));
+                if (!pathAllowedWithoutAsking(full, PathAccess::Read)) return true;
+            }
             std::lock_guard<std::mutex> lk(mu);
             for (const auto& line : fr.lines) {
                 if (line.kind != bro::search::LineKind::Match) continue;
@@ -300,7 +304,7 @@ static Value js_grepSync(Value, std::span<const Value> args) {
         Value mrVal = ev::getProperty(optP.get(), "maxResults");
         if (ev::isNumber(mrVal)) {
             double d = ev::toDouble(mrVal);
-            if (d > 0) max_results = static_cast<size_t>(d);
+            if (std::isfinite(d) && d > 0) max_results = static_cast<size_t>(d);
         }
         Value omVal = ev::getProperty(optP.get(), "onMatch");
         if (ev::isFunction(omVal)) onMatchFn.set(omVal);
@@ -332,7 +336,8 @@ static Value js_grepSync(Value, std::span<const Value> args) {
         }
     };
 
-    executeGrep(std::filesystem::path(rootStr), grep, walk_opts, max_results,
+    const bool gate_active = isAccessGateActive();
+    executeGrep(std::filesystem::path(rootStr), grep, walk_opts, max_results, gate_active,
                 cancel_tok ? cancel_tok.get() : nullptr, hits, on_hit);
 
     ev::Persistent resArr(ev::makeArray(static_cast<uint32_t>(hits.size())));
@@ -376,7 +381,7 @@ static Value js_grep(Value, std::span<const Value> args) {
         Value mrVal = ev::getProperty(optP.get(), "maxResults");
         if (ev::isNumber(mrVal)) {
             double d = ev::toDouble(mrVal);
-            if (d > 0) max_results = static_cast<size_t>(d);
+            if (std::isfinite(d) && d > 0) max_results = static_cast<size_t>(d);
         }
         Value omVal = ev::getProperty(optP.get(), "onMatch");
         if (ev::isFunction(omVal)) onMatchFn.set(omVal);
@@ -393,10 +398,13 @@ static Value js_grep(Value, std::span<const Value> args) {
         cancel_tok = std::make_shared<bro::search::CancellationToken>();
     }
 
+    auto state = std::make_shared<AsyncJobState>();
+    state->is_grep = true;
+    state->cancel_token = cancel_tok;
+
     auto job = std::make_shared<AsyncJob>();
-    job->is_grep = true;
     job->root = std::filesystem::path(rootStr);
-    job->cancel_token = cancel_tok;
+    job->state = state;
     job->promise.set(ev::createPromise());
     job->callback.set(onMatchFn.get());
 
@@ -408,21 +416,29 @@ static Value js_grep(Value, std::span<const Value> args) {
         return job->promise.get();
     }
 
-    job->worker = std::thread([job, root = std::filesystem::path(rootStr), grep, walk_opts, max_results] {
-        try {
-            executeGrep(root, grep, walk_opts, max_results, job->cancel_token.get(), job->grep_result,
-                        [&](const AsyncJob::Hit& h) {
-                            std::lock_guard<std::mutex> lk(job->stream_grep_mu);
-                            job->stream_grep.push_back(h);
-                        });
-        } catch (const std::exception& e) {
-            job->error = e.what();
-        }
-        job->done.store(true, std::memory_order_release);
-    });
-
+    const bool gate_active = isAccessGateActive();
     Value pVal = job->promise.get();
     trackAsyncJob(job);
+
+    try {
+        job->worker = std::thread(
+            [state, root = std::filesystem::path(rootStr), grep, walk_opts, max_results, gate_active] {
+                try {
+                    executeGrep(root, grep, walk_opts, max_results, gate_active, state->cancel_token.get(),
+                                state->grep_result, [&](const AsyncJob::Hit& h) {
+                                    std::lock_guard<std::mutex> lk(state->stream_grep_mu);
+                                    state->stream_grep.push_back(h);
+                                });
+                } catch (const std::exception& e) {
+                    state->error = e.what();
+                }
+                state->done.store(true, std::memory_order_release);
+            });
+    } catch (const std::exception& e) {
+        state->error = e.what();
+        state->done.store(true, std::memory_order_release);
+    }
+
     return pVal;
 }
 
@@ -526,7 +542,11 @@ static void decorateRegex(ObjectBuilder& b) {
         auto* rxPtr = unwrapRegex(self);
         if (!rxPtr || !*rxPtr) return ev::throwTypeError("Regex: invalid receiver");
         std::string haystack = !args.empty() && ev::isString(args[0]) ? ev::toUtf8(args[0]) : "";
-        size_t start = args.size() > 1 ? static_cast<size_t>(ev::toDouble(args[1])) : 0;
+        size_t start = 0;
+        if (args.size() > 1 && ev::isNumber(args[1])) {
+            double d = ev::toDouble(args[1]);
+            if (std::isfinite(d) && d > 0) start = static_cast<size_t>(std::min(d, static_cast<double>(haystack.size())));
+        }
 
         auto match = (*rxPtr)->find(haystack, start);
         if (!match) return ev::null();
@@ -542,7 +562,11 @@ static void decorateRegex(ObjectBuilder& b) {
         auto* rxPtr = unwrapRegex(self);
         if (!rxPtr || !*rxPtr) return ev::throwTypeError("Regex: invalid receiver");
         std::string haystack = !args.empty() && ev::isString(args[0]) ? ev::toUtf8(args[0]) : "";
-        size_t start = args.size() > 1 ? static_cast<size_t>(ev::toDouble(args[1])) : 0;
+        size_t start = 0;
+        if (args.size() > 1 && ev::isNumber(args[1])) {
+            double d = ev::toDouble(args[1]);
+            if (std::isfinite(d) && d > 0) start = static_cast<size_t>(std::min(d, static_cast<double>(haystack.size())));
+        }
 
         auto match = (*rxPtr)->find(haystack, start);
         if (!match) return ev::null();

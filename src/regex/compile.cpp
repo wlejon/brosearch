@@ -203,6 +203,7 @@ private:
 
     uint32_t compile_repeat(const Hir& h, uint32_t next) {
         const Hir& sub = h.subs[0];
+        if (sub.kind == Hir::Kind::Empty || h.max == 0) return next;
         uint32_t n = next;
         if (h.max == Hir::kInf) {
             uint32_t loop = emit_union_placeholder();

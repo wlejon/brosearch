@@ -9,8 +9,62 @@ namespace brosearch::api {
 
 namespace {
 
-thread_local std::vector<std::shared_ptr<AsyncJob>> t_jobs;
+struct ThreadJobsGuard {
+    std::vector<std::shared_ptr<AsyncJob>> jobs;
+
+    ~ThreadJobsGuard() {
+        std::vector<std::shared_ptr<AsyncJob>> local;
+        local.swap(jobs);
+        for (auto& job : local) {
+            releaseHeldPath(job->held);
+            if (job->state && job->state->cancel_token) {
+                job->state->cancel_token->cancel();
+            }
+            job->callback.set(ev::undefined());
+            job->promise.set(ev::undefined());
+        }
+        for (auto& job : local) {
+            if (job->worker.joinable()) {
+                job->worker.join();
+            }
+        }
+    }
+};
+
+thread_local ThreadJobsGuard t_jobs;
 thread_local uint64_t t_next_job_id = 0;
+
+void cancelJobsForRealm(ev::Realm* realm) {
+    if (t_jobs.jobs.empty()) return;
+    std::vector<std::shared_ptr<AsyncJob>> matched;
+    std::vector<std::shared_ptr<AsyncJob>> remaining;
+    for (auto& job : t_jobs.jobs) {
+        if (job->realm == realm) {
+            matched.push_back(std::move(job));
+        } else {
+            remaining.push_back(std::move(job));
+        }
+    }
+    t_jobs.jobs = std::move(remaining);
+    for (auto& job : matched) {
+        releaseHeldPath(job->held);
+        if (job->state && job->state->cancel_token) {
+            job->state->cancel_token->cancel();
+        }
+        job->callback.set(ev::undefined());
+        job->promise.set(ev::undefined());
+    }
+    for (auto& job : matched) {
+        if (job->worker.joinable()) {
+            job->worker.join();
+        }
+    }
+}
+
+void ensureRealmShutdownHook() {
+    static std::once_flag s_hookOnce;
+    std::call_once(s_hookOnce, [] { ev::addRealmDestroyHook(&cancelJobsForRealm); });
+}
 
 Value js_tick(Value, std::span<const Value>) {
     tickSearchAsync();
@@ -32,28 +86,32 @@ Value makeError(const std::string& msg) {
 }
 
 void trackAsyncJob(std::shared_ptr<AsyncJob> job) {
+    ensureRealmShutdownHook();
     job->id = ++t_next_job_id;
+    job->realm = ev::currentRealm();
     std::weak_ptr<AsyncJob> weak = job;
     job->held = holdPath(job->root, [weak](const std::string& refusal) {
         auto j = weak.lock();
         if (!j) return;
         j->held = 0;  // the ledger let it go before calling
         j->revoked = refusal;
-        if (j->cancel_token) j->cancel_token->cancel();
+        if (j->state && j->state->cancel_token) j->state->cancel_token->cancel();
     });
-    t_jobs.push_back(std::move(job));
+    t_jobs.jobs.push_back(std::move(job));
 }
 
 static bool drainJobStream(AsyncJob& job) {
+    if (!job.state) return false;
     if (!job.revoked.empty()) return false;  // what it read after the grant went is not reported
     if (!ev::isFunction(job.callback.get())) return false;
 
+    auto& st = *job.state;
     bool did_work = false;
-    if (!job.is_grep) {
+    if (!st.is_grep) {
         std::vector<std::string> batch;
         {
-            std::lock_guard<std::mutex> lk(job.stream_files_mu);
-            batch.swap(job.stream_files);
+            std::lock_guard<std::mutex> lk(st.stream_files_mu);
+            batch.swap(st.stream_files);
         }
         if (!batch.empty()) {
             did_work = true;
@@ -67,8 +125,8 @@ static bool drainJobStream(AsyncJob& job) {
     } else {
         std::vector<AsyncJob::Hit> batch;
         {
-            std::lock_guard<std::mutex> lk(job.stream_grep_mu);
-            batch.swap(job.stream_grep);
+            std::lock_guard<std::mutex> lk(st.stream_grep_mu);
+            batch.swap(st.stream_grep);
         }
         if (!batch.empty()) {
             did_work = true;
@@ -89,11 +147,11 @@ static bool drainJobStream(AsyncJob& job) {
 
 bool drainAsyncJobs() {
     bool did_work = false;
-    if (t_jobs.empty()) return false;
+    if (t_jobs.jobs.empty()) return false;
 
     // 1. Drain streaming callbacks on JS thread over a snapshot so re-entrant
     // trackAsyncJob() / cancelAllAsyncJobs() calls cannot invalidate iterators.
-    std::vector<std::shared_ptr<AsyncJob>> snapshot = t_jobs;
+    std::vector<std::shared_ptr<AsyncJob>> snapshot = t_jobs.jobs;
     for (auto& job : snapshot) {
         if (drainJobStream(*job)) {
             did_work = true;
@@ -104,14 +162,14 @@ bool drainAsyncJobs() {
     std::vector<std::shared_ptr<AsyncJob>> remaining;
     std::vector<std::shared_ptr<AsyncJob>> completed;
 
-    for (auto& job : t_jobs) {
-        if (job->done.load(std::memory_order_acquire)) {
+    for (auto& job : t_jobs.jobs) {
+        if (job->state && job->state->done.load(std::memory_order_acquire)) {
             completed.push_back(std::move(job));
         } else {
             remaining.push_back(std::move(job));
         }
     }
-    t_jobs = std::move(remaining);
+    t_jobs.jobs = std::move(remaining);
 
     for (auto& job : completed) {
         if (job->worker.joinable()) {
@@ -123,33 +181,37 @@ bool drainAsyncJobs() {
         drainJobStream(*job);
         releaseHeldPath(job->held);
 
-        if (!job->revoked.empty()) {
-            ev::Persistent err(newRevokedError(job->revoked, job->root));
-            ev::rejectPromise(job->promise.get(), err.get());
-        } else if (!job->error.empty()) {
-            ev::Persistent err(makeError(job->error));
-            ev::rejectPromise(job->promise.get(), err.get());
-        } else if (!job->is_grep) {
-            ev::Persistent resArr(ev::makeArray(static_cast<uint32_t>(job->files_result.size())));
-            for (size_t i = 0; i < job->files_result.size(); ++i) {
-                ev::Persistent s(ev::fromUtf8(job->files_result[i]));
-                resArr.set(ev::setElement(resArr.get(), static_cast<uint32_t>(i), s.get()));
+        auto& st = *job->state;
+        if (!ev::isUndefined(job->promise.get())) {
+            if (!job->revoked.empty()) {
+                ev::Persistent err(newRevokedError(job->revoked, job->root));
+                ev::rejectPromise(job->promise.get(), err.get());
+            } else if (!st.error.empty()) {
+                ev::Persistent err(makeError(st.error));
+                ev::rejectPromise(job->promise.get(), err.get());
+            } else if (!st.is_grep) {
+                ev::Persistent resArr(ev::makeArray(static_cast<uint32_t>(st.files_result.size())));
+                for (size_t i = 0; i < st.files_result.size(); ++i) {
+                    ev::Persistent s(ev::fromUtf8(st.files_result[i]));
+                    resArr.set(ev::setElement(resArr.get(), static_cast<uint32_t>(i), s.get()));
+                }
+                ev::resolvePromise(job->promise.get(), resArr.get());
+            } else {
+                ev::Persistent resArr(ev::makeArray(static_cast<uint32_t>(st.grep_result.size())));
+                for (size_t i = 0; i < st.grep_result.size(); ++i) {
+                    const auto& h = st.grep_result[i];
+                    ObjectBuilder hb;
+                    hb.set("path", h.path);
+                    hb.set("line", static_cast<double>(h.line));
+                    hb.set("column", static_cast<double>(h.column));
+                    hb.set("text", h.text);
+                    resArr.set(ev::setElement(resArr.get(), static_cast<uint32_t>(i), hb.get()));
+                }
+                ev::resolvePromise(job->promise.get(), resArr.get());
             }
-            ev::resolvePromise(job->promise.get(), resArr.get());
-        } else {
-            ev::Persistent resArr(ev::makeArray(static_cast<uint32_t>(job->grep_result.size())));
-            for (size_t i = 0; i < job->grep_result.size(); ++i) {
-                const auto& h = job->grep_result[i];
-                ObjectBuilder hb;
-                hb.set("path", h.path);
-                hb.set("line", static_cast<double>(h.line));
-                hb.set("column", static_cast<double>(h.column));
-                hb.set("text", h.text);
-                resArr.set(ev::setElement(resArr.get(), static_cast<uint32_t>(i), hb.get()));
-            }
-            ev::resolvePromise(job->promise.get(), resArr.get());
         }
         job->callback.set(ev::undefined());
+        job->promise.set(ev::undefined());
     }
 
     return did_work;
@@ -157,13 +219,14 @@ bool drainAsyncJobs() {
 
 void cancelAllAsyncJobs() {
     std::vector<std::shared_ptr<AsyncJob>> jobs;
-    jobs.swap(t_jobs);
+    jobs.swap(t_jobs.jobs);
     for (auto& job : jobs) {
         releaseHeldPath(job->held);
-        if (job->cancel_token) {
-            job->cancel_token->cancel();
+        if (job->state && job->state->cancel_token) {
+            job->state->cancel_token->cancel();
         }
         job->callback.set(ev::undefined());
+        job->promise.set(ev::undefined());
     }
     for (auto& job : jobs) {
         if (job->worker.joinable()) {
@@ -203,6 +266,7 @@ static Value ensureBroSearch() {
 }
 
 void installSearch() {
+    ensureRealmShutdownHook();
     ev::Persistent searchObjVal(ensureBroSearch());
     ObjectBuilder searchObj(searchObjVal.get());
 

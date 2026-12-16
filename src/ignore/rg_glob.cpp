@@ -74,6 +74,8 @@ std::string encode(char32_t c) {
 
 class Parser {
 public:
+    static constexpr size_t kMaxBraceDepth = 64;
+
     explicit Parser(std::u32string chars) : chars_(std::move(chars)) { frames_.push_back({Tokens{}}); }
 
     std::optional<Tokens> parse(std::string& err) {
@@ -83,7 +85,13 @@ public:
             case '?': push({Token::Kind::Any}); break;
             case '*': parse_star(); break;
             case '[': ok = parse_class(err); break;
-            case '{': frames_.push_back({Tokens{}}); break;
+            case '{':
+                if (frames_.size() > kMaxBraceDepth) {
+                    err = "alternate group nesting too deep";
+                    return std::nullopt;
+                }
+                frames_.push_back({Tokens{}});
+                break;
             case '}':
                 if (frames_.size() <= 1) {
                     err = "unopened alternate group; missing '{'";

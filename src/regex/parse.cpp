@@ -156,7 +156,7 @@ private:
                 items.push_back(parse_group(flags, depth, at));
                 continue;
             }
-            items.push_back(parse_atom(flags));
+            items.push_back(parse_atom(flags, depth));
         }
         return Hir::concat(std::move(items));
     }
@@ -307,7 +307,7 @@ private:
         ++i_;  // '>'
     }
 
-    Hir parse_atom(ParseFlags& flags) {
+    Hir parse_atom(ParseFlags& flags, size_t depth) {
         size_t at = i_;
         char c = p_[i_];
         switch (c) {
@@ -331,7 +331,7 @@ private:
                 return Hir::look_at(flags.multi_line ? (flags.crlf ? Look::EndLineCrlf : Look::EndLine) : Look::EndText);
             case '[':
                 ++i_;
-                return parse_class(flags, at);
+                return parse_class(flags, depth, at);
             case '\\':
                 return parse_escape(flags);
             default:
@@ -499,21 +499,22 @@ private:
 
     // ---- Character classes -------------------------------------------------------------
 
-    Hir parse_class(const ParseFlags& flags, size_t open_at) {
+    Hir parse_class(const ParseFlags& flags, size_t depth, size_t open_at) {
         bool negated = false;
-        CharSet set = parse_class_body(flags, open_at, negated);
+        CharSet set = parse_class_body(flags, depth + 1, open_at, negated);
         return finish_class(std::move(set), negated, flags);
     }
 
     // After '['. Consumes through the matching ']'. Returns the positive set (+ negation flag).
-    CharSet parse_class_body(const ParseFlags& flags, size_t open_at, bool& negated) {
+    CharSet parse_class_body(const ParseFlags& flags, size_t depth, size_t open_at, bool& negated) {
+        if (depth > opts_.nest_limit) fail("exceeds nest limit");
         negated = false;
         skip_ws(flags);
         if (peek() == '^') {
             negated = true;
             ++i_;
         }
-        CharSet acc = parse_class_union(flags, open_at, true);
+        CharSet acc = parse_class_union(flags, depth, open_at, true);
         for (;;) {
             skip_ws(flags);
             if (eof()) fail_at("unclosed character class", open_at);
@@ -524,7 +525,7 @@ private:
             char op = p_[i_];
             if (!((op == '&' || op == '-' || op == '~') && peek(1) == op)) fail("unexpected character in class");
             i_ += 2;
-            CharSet rhs = parse_class_union(flags, open_at, false);
+            CharSet rhs = parse_class_union(flags, depth, open_at, false);
             if (op == '&') acc.intersect(rhs);
             else if (op == '-') acc.subtract(rhs);
             else acc.symmetric_difference(rhs);
@@ -538,7 +539,7 @@ private:
         return (c == '&' || c == '-' || c == '~') && peek(1) == c;
     }
 
-    CharSet parse_class_union(const ParseFlags& flags, size_t open_at, bool first) {
+    CharSet parse_class_union(const ParseFlags& flags, size_t depth, size_t open_at, bool first) {
         CharSet acc;
         bool any = false;
         for (;;) {
@@ -548,7 +549,7 @@ private:
             if (c == ']' && !(first && !any)) break;
             if (at_class_op() && any) break;
             if (at_class_op() && !any && !first) fail("class set operation missing operand");
-            ClassItem item = parse_class_item(flags, open_at, first && !any);
+            ClassItem item = parse_class_item(flags, depth, open_at, first && !any);
             any = true;
             if (item.is_char) {
                 skip_ws(flags);
@@ -557,7 +558,7 @@ private:
                     size_t dash = i_;
                     ++i_;
                     skip_ws(flags);
-                    ClassItem hi = parse_class_item(flags, open_at, false);
+                    ClassItem hi = parse_class_item(flags, depth, open_at, false);
                     if (!hi.is_char) fail_at("invalid range boundary, must be a literal", dash);
                     if (hi.c < item.c) fail_at("invalid range: start greater than end", dash);
                     acc.add(item.c, hi.c);
@@ -573,7 +574,7 @@ private:
         return acc;
     }
 
-    ClassItem parse_class_item(const ParseFlags& flags, size_t open_at, bool first) {
+    ClassItem parse_class_item(const ParseFlags& flags, size_t depth, size_t open_at, bool first) {
         ClassItem item;
         char c = p_[i_];
         if (c == '[') {
@@ -594,7 +595,7 @@ private:
             }
             ++i_;
             bool neg = false;
-            CharSet s = parse_class_body(flags, open_at, neg);
+            CharSet s = parse_class_body(flags, depth + 1, open_at, neg);
             if (neg) s.negate(flags.unicode ? kMaxCodepoint : 0xFF, flags.unicode);
             item.set = s;
             return item;

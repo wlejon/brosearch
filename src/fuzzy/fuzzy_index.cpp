@@ -48,6 +48,7 @@ struct StoredItem {
 };
 
 struct Chunk {
+    uint64_t id = 0;
     std::unique_ptr<StoredItem[]> items{new StoredItem[kChunkSize]};
     std::atomic<uint32_t> count{0};
     uint32_t base = 0;  // index of items[0]
@@ -63,16 +64,18 @@ struct CacheEntry {
 struct FuzzyIndex::Impl {
     FuzzyOptions options;
     mutable std::shared_mutex chunks_mutex;  // guards the chunk list (not item contents)
-    std::deque<std::unique_ptr<Chunk>> chunks;
+    std::deque<std::shared_ptr<Chunk>> chunks;
+    uint64_t next_chunk_id = 1;
     std::atomic<size_t> total{0};
 
     std::mutex cache_mutex;
-    std::unordered_map<const Chunk*, std::vector<CacheEntry>> cache;
+    std::unordered_map<uint64_t, std::vector<CacheEntry>> cache;
+    uint64_t cache_generation = 0;
     bool cache_enabled = true;
 
-    const Bitmap* lookup(const Chunk* c, const std::string& key, Bitmap& out) {
+    const Bitmap* lookup(uint64_t chunk_id, const std::string& key, Bitmap& out) {
         std::lock_guard<std::mutex> lock(cache_mutex);
-        auto it = cache.find(c);
+        auto it = cache.find(chunk_id);
         if (it == cache.end()) return nullptr;
         for (auto& e : it->second)
             if (e.key == key) {
@@ -83,9 +86,9 @@ struct FuzzyIndex::Impl {
     }
 
     // fzf ChunkCache.Search: the longest proper prefix or suffix of the key with an entry.
-    const Bitmap* search(const Chunk* c, const std::string& key, Bitmap& out) {
+    const Bitmap* search(uint64_t chunk_id, const std::string& key, Bitmap& out) {
         std::lock_guard<std::mutex> lock(cache_mutex);
-        auto it = cache.find(c);
+        auto it = cache.find(chunk_id);
         if (it == cache.end()) return nullptr;
         for (size_t idx = 1; idx < key.size(); ++idx) {
             std::string_view prefix(key.data(), key.size() - idx);
@@ -101,9 +104,10 @@ struct FuzzyIndex::Impl {
         return nullptr;
     }
 
-    void store(const Chunk* c, const std::string& key, const Bitmap& bits) {
+    void store(uint64_t chunk_id, uint64_t generation, const std::string& key, const Bitmap& bits) {
         std::lock_guard<std::mutex> lock(cache_mutex);
-        auto& v = cache[c];
+        if (!cache_enabled || cache_generation != generation) return;
+        auto& v = cache[chunk_id];
         for (auto& e : v)
             if (e.key == key) {
                 e.bits = bits;
@@ -115,7 +119,8 @@ struct FuzzyIndex::Impl {
 
     void append_locked(std::string_view text) {
         if (chunks.empty() || chunks.back()->count.load(std::memory_order_relaxed) == kChunkSize) {
-            auto c = std::make_unique<Chunk>();
+            auto c = std::make_shared<Chunk>();
+            c->id = next_chunk_id++;
             c->base = static_cast<uint32_t>(total.load(std::memory_order_relaxed));
             chunks.push_back(std::move(c));
         }
@@ -176,6 +181,7 @@ void FuzzyIndex::set_cache_enabled(bool enabled) {
 
 void FuzzyIndex::clear_cache() {
     std::lock_guard<std::mutex> lock(impl_->cache_mutex);
+    ++impl_->cache_generation;
     impl_->cache.clear();
 }
 
@@ -192,12 +198,17 @@ FuzzySearchResult FuzzyIndex::search(std::string_view query_text, size_t limit, 
     FuzzyQuery query(query_text, impl_->options);
     const QueryImpl& q = query.impl();
 
-    // Snapshot: chunk pointers and their counts at this moment.
-    std::vector<std::pair<const Chunk*, uint32_t>> snap;
+    // Snapshot: retained chunk references and their counts at this moment.
+    std::vector<std::pair<std::shared_ptr<const Chunk>, uint32_t>> snap;
+    uint64_t cache_gen = 0;
+    bool use_cache = false;
     {
         std::shared_lock<std::shared_mutex> lock(impl_->chunks_mutex);
         snap.reserve(impl_->chunks.size());
-        for (auto& c : impl_->chunks) snap.emplace_back(c.get(), c->count.load(std::memory_order_acquire));
+        for (const auto& c : impl_->chunks) snap.emplace_back(c, c->count.load(std::memory_order_acquire));
+        std::lock_guard<std::mutex> cache_lock(impl_->cache_mutex);
+        use_cache = impl_->cache_enabled;
+        cache_gen = impl_->cache_generation;
     }
     for (auto& s : snap) out.item_count += s.second;
 
@@ -208,11 +219,6 @@ FuzzySearchResult FuzzyIndex::search(std::string_view query_text, size_t limit, 
         return out;
     }
 
-    bool use_cache;
-    {
-        std::lock_guard<std::mutex> lock(impl_->cache_mutex);
-        use_cache = impl_->cache_enabled;
-    }
     const std::string& key = q.cache_key;
     const bool cacheable = q.cacheable && use_cache;
 
@@ -227,14 +233,14 @@ FuzzySearchResult FuzzyIndex::search(std::string_view query_text, size_t limit, 
                 cancelled.store(true, std::memory_order_relaxed);
                 return;
             }
-            const Chunk* c = snap[ci].first;
+            const Chunk* c = snap[ci].first.get();
             const uint32_t count = snap[ci].second;
             const bool full = count == kChunkSize;
             Bitmap cached_store{};
             const Bitmap* cached = nullptr;
             if (use_cache && full && !key.empty()) {
-                if (cacheable) cached = impl_->lookup(c, key, cached_store);
-                if (!cached) cached = impl_->search(c, key, cached_store);
+                if (cacheable) cached = impl_->lookup(c->id, key, cached_store);
+                if (!cached) cached = impl_->search(c->id, key, cached_store);
             }
             Bitmap bits{};
             auto& res = per_chunk[ci];
@@ -250,7 +256,7 @@ FuzzySearchResult FuzzyIndex::search(std::string_view query_text, size_t limit, 
                 }
             }
             scanned[ci] = n_scanned;
-            if (cacheable && full && res.size() <= kQueryCacheMax) impl_->store(c, key, bits);
+            if (cacheable && full && res.size() <= kQueryCacheMax) impl_->store(c->id, cache_gen, key, bits);
         }
     });
     out.cancelled = cancelled.load();
@@ -264,7 +270,7 @@ FuzzySearchResult FuzzyIndex::search(std::string_view query_text, size_t limit, 
     out.results = finish_results(hits, q.sortable, limit, q.options.tac);
     if (with_positions) {
         fill_positions(q, out.results, [&](uint32_t idx) {
-            const Chunk* c = snap[idx / kChunkSize].first;
+            const Chunk* c = snap[idx / kChunkSize].first.get();
             return std::string_view(c->items[idx % kChunkSize].text);
         });
     }

@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <system_error>
+#include <unordered_set>
 
 namespace brosearch::api {
 
@@ -32,7 +33,7 @@ static bro::search::WalkOptions parseWalkOptions(Value optVal) {
     Value depVal = ev::getProperty(opt.get(), "maxDepth");
     if (ev::isNumber(depVal)) {
         double d = ev::toDouble(depVal);
-        if (d >= 0) o.max_depth = static_cast<size_t>(d);
+        if (std::isfinite(d) && d >= 0) o.max_depth = static_cast<size_t>(d);
     }
     Value symVal = ev::getProperty(opt.get(), "followSymlinks");
     if (!ev::isUndefined(symVal)) {
@@ -45,56 +46,137 @@ static bro::search::WalkOptions parseWalkOptions(Value optVal) {
     ev::HandleScope scope;
     ev::Local globsVal(scope, ev::getProperty(opt.get(), "globs"));
     if (ev::isObject(globsVal)) {
-        Value lenVal = ev::getProperty(globsVal, "length");
-        if (ev::isNumber(lenVal)) {
-            uint32_t gn = static_cast<uint32_t>(ev::toDouble(lenVal));
-            for (uint32_t i = 0; i < gn; ++i) {
-                Value g = ev::getElement(globsVal, i);
-                if (ev::isString(g)) o.globs.push_back(ev::toUtf8(g));
-            }
+        uint32_t gn = readArrayLength(globsVal, kMaxGlobs);
+        for (uint32_t i = 0; i < gn; ++i) {
+            Value g = ev::getElement(globsVal, i);
+            if (ev::isString(g)) o.globs.push_back(ev::toUtf8(g));
         }
     }
     return o;
+}
+
+static void walkWithGate(const std::filesystem::path& root,
+                         const bro::search::WalkOptions& walk_opts,
+                         bool gate_active,
+                         const std::string& prefix,
+                         std::unordered_set<std::string>& visited_dirs,
+                         std::mutex& visited_mu,
+                         const bro::search::CancellationToken* token,
+                         const std::function<bool(const std::string&)>& emit_path) {
+    bro::search::WalkOptions opts = walk_opts;
+    const bool gated_follow = gate_active && walk_opts.follow_symlinks;
+    if (gated_follow) {
+        opts.follow_symlinks = false;
+        opts.native_paths = true;
+    }
+
+    struct LinkedDir {
+        std::filesystem::path target;
+        std::string rel;
+        size_t remaining_depth;
+    };
+    std::vector<LinkedDir> linked_dirs;
+    std::mutex linked_mu;
+    std::atomic<bool> stop{false};
+
+    bro::search::walk(root, opts, [&](const bro::search::WalkEntry& e) -> bool {
+        if (stop.load(std::memory_order_relaxed) || (token && token->is_cancelled())) return false;
+
+        if (gated_follow && e.type == bro::search::EntryType::Symlink && e.native_path) {
+            if (!pathAllowedWithoutAsking(*e.native_path, PathAccess::Read)) return true;
+            std::error_code sec;
+            auto st = std::filesystem::status(*e.native_path, sec);
+            if (sec) return true;
+            std::string rel = prefix.empty() ? std::string(e.rel_path) : (prefix + std::string(e.rel_path));
+            if (std::filesystem::is_regular_file(st)) {
+                if (!emit_path(rel)) {
+                    stop.store(true, std::memory_order_relaxed);
+                    return false;
+                }
+            } else if (std::filesystem::is_directory(st)) {
+                if (walk_opts.yield_directories && !emit_path(rel)) {
+                    stop.store(true, std::memory_order_relaxed);
+                    return false;
+                }
+                if (e.depth < walk_opts.max_depth) {
+                    bool loop = false;
+                    std::string canon = canonicalPathUtf8(*e.native_path, &loop);
+                    if (!loop) {
+                        bool fresh = false;
+                        {
+                            std::lock_guard<std::mutex> lk(visited_mu);
+                            fresh = visited_dirs.insert(canon).second;
+                        }
+                        if (fresh) {
+                            std::lock_guard<std::mutex> lk(linked_mu);
+                            linked_dirs.push_back({*e.native_path, rel + "/", walk_opts.max_depth - e.depth});
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (e.type != bro::search::EntryType::File &&
+            !(walk_opts.yield_directories && e.type == bro::search::EntryType::Directory)) {
+            return true;
+        }
+        std::string rel = prefix.empty() ? std::string(e.rel_path) : (prefix + std::string(e.rel_path));
+        if (!emit_path(rel)) {
+            stop.store(true, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }, token);
+
+    for (const auto& ld : linked_dirs) {
+        if (stop.load(std::memory_order_relaxed) || (token && token->is_cancelled())) break;
+        bro::search::WalkOptions sub = walk_opts;
+        sub.max_depth = ld.remaining_depth;
+        walkWithGate(ld.target, sub, gate_active, ld.rel, visited_dirs, visited_mu, token, emit_path);
+    }
 }
 
 static void executeWalk(const std::filesystem::path& root,
                         const bro::search::WalkOptions& walk_opts,
                         const std::string& query,
                         size_t max_results,
+                        bool gate_active,
                         const bro::search::CancellationToken* token,
                         std::vector<std::string>& out_files,
                         const std::function<void(const std::string&)>& on_file = nullptr) {
     std::error_code ec;
     bool root_is_file = std::filesystem::is_regular_file(root, ec);
     std::mutex mu;
+    std::unordered_set<std::string> visited_dirs;
+    std::mutex visited_mu;
+    if (gate_active && walk_opts.follow_symlinks && !root_is_file) {
+        bool loop = false;
+        std::string canon = canonicalPathUtf8(root, &loop);
+        if (!loop) visited_dirs.insert(std::move(canon));
+    }
 
     if (query.empty()) {
-        bro::search::walk(root, walk_opts, [&](const bro::search::WalkEntry& e) -> bool {
-            if (token && token->is_cancelled()) return false;
-            if (e.type != bro::search::EntryType::File && !(walk_opts.yield_directories && e.type == bro::search::EntryType::Directory)) {
-                return true;
-            }
-            std::string p = root_is_file ? root.string() : std::string(e.rel_path);
-            {
-                std::lock_guard<std::mutex> lk(mu);
-                if (max_results > 0 && out_files.size() >= max_results) return false;
-                out_files.push_back(p);
-            }
-            if (on_file) on_file(p);
-            return true;
-        }, token);
+        walkWithGate(root, walk_opts, gate_active, "", visited_dirs, visited_mu, token,
+                     [&](const std::string& rel) -> bool {
+                         std::string p = root_is_file ? root.string() : rel;
+                         {
+                             std::lock_guard<std::mutex> lk(mu);
+                             if (max_results > 0 && out_files.size() >= max_results) return false;
+                             out_files.push_back(p);
+                         }
+                         if (on_file) on_file(p);
+                         return true;
+                     });
     } else {
         std::vector<std::string> walked;
-        bro::search::walk(root, walk_opts, [&](const bro::search::WalkEntry& e) -> bool {
-            if (token && token->is_cancelled()) return false;
-            if (e.type != bro::search::EntryType::File && !(walk_opts.yield_directories && e.type == bro::search::EntryType::Directory)) {
-                return true;
-            }
-            std::string p = root_is_file ? root.string() : std::string(e.rel_path);
-            std::lock_guard<std::mutex> lk(mu);
-            walked.push_back(std::move(p));
-            return true;
-        }, token);
+        walkWithGate(root, walk_opts, gate_active, "", visited_dirs, visited_mu, token,
+                     [&](const std::string& rel) -> bool {
+                         std::string p = root_is_file ? root.string() : rel;
+                         std::lock_guard<std::mutex> lk(mu);
+                         walked.push_back(std::move(p));
+                         return true;
+                     });
 
         bro::search::FuzzyOptions fopts;
         fopts.scheme = bro::search::FuzzyScheme::Path;
@@ -130,7 +212,7 @@ static Value js_filesSync(Value, std::span<const Value> args) {
         Value mrVal = ev::getProperty(optP.get(), "maxResults");
         if (ev::isNumber(mrVal)) {
             double d = ev::toDouble(mrVal);
-            if (d > 0) max_results = static_cast<size_t>(d);
+            if (std::isfinite(d) && d > 0) max_results = static_cast<size_t>(d);
         }
 
         Value ofVal = ev::getProperty(optP.get(), "onFile");
@@ -153,7 +235,8 @@ static Value js_filesSync(Value, std::span<const Value> args) {
         }
     };
 
-    executeWalk(root, walk_opts, query, max_results, cancel_tok ? cancel_tok.get() : nullptr, files, on_file);
+    const bool gate_active = isAccessGateActive();
+    executeWalk(root, walk_opts, query, max_results, gate_active, cancel_tok ? cancel_tok.get() : nullptr, files, on_file);
 
     ev::Persistent resArr(ev::makeArray(static_cast<uint32_t>(files.size())));
     for (size_t i = 0; i < files.size(); ++i) {
@@ -184,7 +267,7 @@ static Value js_files(Value, std::span<const Value> args) {
         Value mrVal = ev::getProperty(optP.get(), "maxResults");
         if (ev::isNumber(mrVal)) {
             double d = ev::toDouble(mrVal);
-            if (d > 0) max_results = static_cast<size_t>(d);
+            if (std::isfinite(d) && d > 0) max_results = static_cast<size_t>(d);
         }
 
         Value ofVal = ev::getProperty(optP.get(), "onFile");
@@ -202,28 +285,38 @@ static Value js_files(Value, std::span<const Value> args) {
         cancel_tok = std::make_shared<bro::search::CancellationToken>();
     }
 
+    auto state = std::make_shared<AsyncJobState>();
+    state->is_grep = false;
+    state->cancel_token = cancel_tok;
+
     auto job = std::make_shared<AsyncJob>();
-    job->is_grep = false;
     job->root = root;
-    job->cancel_token = cancel_tok;
+    job->state = state;
     job->promise.set(ev::createPromise());
     job->callback.set(onFileFn.get());
 
-    job->worker = std::thread([job, root, walk_opts, query, max_results] {
-        try {
-            executeWalk(root, walk_opts, query, max_results, job->cancel_token.get(), job->files_result,
-                        [&](const std::string& p) {
-                            std::lock_guard<std::mutex> lk(job->stream_files_mu);
-                            job->stream_files.push_back(p);
-                        });
-        } catch (const std::exception& e) {
-            job->error = e.what();
-        }
-        job->done.store(true, std::memory_order_release);
-    });
-
+    const bool gate_active = isAccessGateActive();
     Value pVal = job->promise.get();
     trackAsyncJob(job);
+
+    try {
+        job->worker = std::thread([state, root, walk_opts, query, max_results, gate_active] {
+            try {
+                executeWalk(root, walk_opts, query, max_results, gate_active, state->cancel_token.get(),
+                            state->files_result, [&](const std::string& p) {
+                                std::lock_guard<std::mutex> lk(state->stream_files_mu);
+                                state->stream_files.push_back(p);
+                            });
+            } catch (const std::exception& e) {
+                state->error = e.what();
+            }
+            state->done.store(true, std::memory_order_release);
+        });
+    } catch (const std::exception& e) {
+        state->error = e.what();
+        state->done.store(true, std::memory_order_release);
+    }
+
     return pVal;
 }
 

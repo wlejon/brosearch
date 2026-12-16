@@ -75,7 +75,7 @@ static Value js_fuzzy(Value, std::span<const Value> args) {
         Value limVal = ev::getProperty(optP.get(), "limit");
         if (ev::isNumber(limVal)) {
             double d = ev::toDouble(limVal);
-            if (d > 0) limit = static_cast<size_t>(d);
+            if (std::isfinite(d) && d > 0) limit = static_cast<size_t>(d);
         }
         Value posVal = ev::getProperty(optP.get(), "withPositions");
         if (!ev::isUndefined(posVal)) {
@@ -89,12 +89,11 @@ static Value js_fuzzy(Value, std::span<const Value> args) {
         }
     }
 
-    Value lenVal = ev::getProperty(candP.get(), "length");
-    if (!ev::isNumber(lenVal)) return ev::makeArray(0);
-    uint32_t count = static_cast<uint32_t>(ev::toDouble(lenVal));
+    uint32_t count = readArrayLength(candP.get(), kMaxFuzzyItems);
+    if (count == 0) return ev::makeArray(0);
 
     std::vector<std::string> items;
-    items.reserve(count);
+    items.reserve(std::min<uint32_t>(count, 4096));
 
     for (uint32_t i = 0; i < count; ++i) {
         ev::HandleScope scope;
@@ -189,10 +188,9 @@ static Value js_FuzzyIndex_ctor(Value, std::span<const Value> args) {
     auto idx = std::make_unique<bro::search::FuzzyIndex>(opts);
 
     if (ev::isObject(itemsP.get())) {
-        Value lenVal = ev::getProperty(itemsP.get(), "length");
-        uint32_t n = static_cast<uint32_t>(ev::toDouble(lenVal));
+        uint32_t n = readArrayLength(itemsP.get(), kMaxFuzzyItems);
         std::vector<std::string> items;
-        items.reserve(n);
+        items.reserve(std::min<uint32_t>(n, 4096));
         for (uint32_t i = 0; i < n; ++i) {
             Value elem = ev::getElement(itemsP.get(), i);
             items.push_back(ev::isString(elem) ? ev::toUtf8(elem) : "");
@@ -213,11 +211,10 @@ static void decorateFuzzyIndex(ObjectBuilder& b) {
             idx->add(ev::toUtf8(args[0]));
         } else if (ev::isObject(args[0])) {
             ev::Persistent arr(args[0]);
-            Value lenVal = ev::getProperty(arr.get(), "length");
-            if (ev::isNumber(lenVal)) {
-                uint32_t n = static_cast<uint32_t>(ev::toDouble(lenVal));
+            uint32_t n = readArrayLength(arr.get(), kMaxFuzzyItems);
+            if (n > 0) {
                 std::vector<std::string> items;
-                items.reserve(n);
+                items.reserve(std::min<uint32_t>(n, 4096));
                 for (uint32_t i = 0; i < n; ++i) {
                     Value elem = ev::getElement(arr.get(), i);
                     items.push_back(ev::isString(elem) ? ev::toUtf8(elem) : "");
@@ -240,7 +237,7 @@ static void decorateFuzzyIndex(ObjectBuilder& b) {
             Value limVal = ev::getProperty(opt.get(), "limit");
             if (ev::isNumber(limVal)) {
                 double d = ev::toDouble(limVal);
-                if (d > 0) limit = static_cast<size_t>(d);
+                if (std::isfinite(d) && d > 0) limit = static_cast<size_t>(d);
             }
             Value posVal = ev::getProperty(opt.get(), "withPositions");
             if (!ev::isUndefined(posVal)) {
@@ -273,10 +270,10 @@ static void decorateFuzzyIndex(ObjectBuilder& b) {
 
     b.def("item", 1, [](Value self, std::span<const Value> args) -> Value {
         auto* idx = unwrapIndex(self);
-        if (!idx || args.empty()) return ev::undefined();
-        uint32_t i = static_cast<uint32_t>(ev::toDouble(args[0]));
-        if (i >= idx->size()) return ev::undefined();
-        return ev::fromUtf8(idx->item(i));
+        if (!idx || args.empty() || !ev::isNumber(args[0])) return ev::undefined();
+        double d = ev::toDouble(args[0]);
+        if (!std::isfinite(d) || d < 0.0 || d >= static_cast<double>(idx->size())) return ev::undefined();
+        return ev::fromUtf8(idx->item(static_cast<uint32_t>(d)));
     });
 
     b.def("clear", 0, [](Value self, std::span<const Value>) -> Value {

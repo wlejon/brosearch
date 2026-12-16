@@ -14,7 +14,9 @@
 #include "brosearch/grep.h"
 #include "brosearch/cancellation_token.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -39,8 +41,14 @@ struct PathRefusal {
     std::string path;     // the absolute path the gate was asked about
     explicit operator bool() const { return !message.empty(); }
 };
-/// Asks the gate about `p` (made absolute and lexically normal).
+/// Asks the gate about `p` (canonicalized, following symlinks including dangling).
 PathRefusal checkPath(const std::filesystem::path& p, PathAccess access);
+/// Non-prompting access check safe from worker threads when accessGateActive().
+bool pathAllowedWithoutAsking(const std::filesystem::path& p, PathAccess access = PathAccess::Read);
+/// Canonical UTF-8 path (following symlinks including dangling); sets `loop` on ELOOP.
+std::string canonicalPathUtf8(const std::filesystem::path& p, bool* loop = nullptr);
+/// True when a host access gate is installed.
+bool isAccessGateActive();
 /// The refusal as an Error: message, code "EACCES", path. Fresh: root it.
 Value newAccessError(const PathRefusal& refusal);
 /// Throws newAccessError into the running program.
@@ -67,14 +75,53 @@ void installGrep(ObjectBuilder& b);
 
 std::shared_ptr<bro::search::CancellationToken> unwrapToken(Value val);
 
-struct AsyncJob {
-    uint64_t id = 0;
-    std::thread worker;
+constexpr uint32_t kMaxGlobs = 4096;
+constexpr uint32_t kMaxFuzzyItems = 1'000'000;
+
+inline uint32_t readArrayLength(Value arr, uint32_t max_len) {
+    Value lenVal = ev::getProperty(arr, "length");
+    if (!ev::isNumber(lenVal)) return 0;
+    double d = ev::toDouble(lenVal);
+    if (!std::isfinite(d) || d <= 0.0) return 0;
+    if (d >= static_cast<double>(max_len)) return max_len;
+    return static_cast<uint32_t>(d);
+}
+
+// Worker-shared state: contains NO JS Values / ev::Persistent and NO std::thread.
+struct AsyncJobState {
+    struct Hit {
+        std::string path;
+        uint64_t line = 0;
+        uint64_t column = 0;
+        std::string text;
+    };
+
     std::shared_ptr<bro::search::CancellationToken> cancel_token;
-    ev::Persistent promise;
-    ev::Persistent callback; // onFile or onMatch
     std::atomic<bool> done{false};
     std::string error;
+
+    // files job
+    bool is_grep = false;
+    std::vector<std::string> files_result;
+    std::mutex stream_files_mu;
+    std::vector<std::string> stream_files;
+
+    // grep job
+    std::vector<Hit> grep_result;
+    std::mutex stream_grep_mu;
+    std::vector<Hit> stream_grep;
+};
+
+// JS-thread-only handle: owns std::thread and ev::Persistent roots; never passed to workers.
+struct AsyncJob {
+    using Hit = AsyncJobState::Hit;
+
+    uint64_t id = 0;
+    ev::Realm* realm = nullptr;
+    std::thread worker;
+    std::shared_ptr<AsyncJobState> state;
+    ev::Persistent promise;
+    ev::Persistent callback; // onFile or onMatch
 
     // What the job reads (the walk's or grep's root), held in the access
     // gate's ledger while it runs (trackAsyncJob). `revoked` is the refusal
@@ -85,22 +132,14 @@ struct AsyncJob {
     uint64_t held = 0;
     std::string revoked;
 
-    // files job
-    bool is_grep = false;
-    std::vector<std::string> files_result;
-    std::mutex stream_files_mu;
-    std::vector<std::string> stream_files;
-
-    // grep job
-    struct Hit {
-        std::string path;
-        uint64_t line = 0;
-        uint64_t column = 0;
-        std::string text;
-    };
-    std::vector<Hit> grep_result;
-    std::mutex stream_grep_mu;
-    std::vector<Hit> stream_grep;
+    ~AsyncJob() {
+        if (state && state->cancel_token) {
+            state->cancel_token->cancel();
+        }
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
 };
 
 void trackAsyncJob(std::shared_ptr<AsyncJob> job);

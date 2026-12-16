@@ -46,7 +46,10 @@ struct Matcher {
         return std::strlen(name) == len && std::memcmp(pat + s, name, len) == 0;
     }
 
-    int dowild(size_t p, size_t text) const {
+    static constexpr int kMaxWildDepth = 128;
+
+    int dowild(size_t p, size_t text, int depth = 0) const {
+        if (depth > kMaxWildDepth) return WM_ABORT_ALL;
         uchar p_ch;
         for (; (p_ch = P(p)) != 0; text++, p++) {
             int matched, match_slash, negated;
@@ -75,7 +78,10 @@ struct Matcher {
                     } else if ((prev_p < 0 || pat[prev_p] == '/') &&
                                (P(p) == 0 || P(p) == '/' || (P(p) == '\\' && P(p + 1) == '/'))) {
                         // "foo/**/bar" also matches "foo/bar": try "**/" matching nothing.
-                        if (P(p) == '/' && dowild(p + 1, text) == WM_MATCH) return WM_MATCH;
+                        if (P(p) == '/') {
+                            int r = dowild(p + 1, text, depth + 1);
+                            if (r == WM_MATCH || r == WM_ABORT_ALL) return r;
+                        }
                         match_slash = 1;
                     } else {
                         match_slash = 0;  // "**" not a whole component: acts like '*'
@@ -107,7 +113,7 @@ struct Matcher {
                         }
                         if (t_ch != p_ch) return match_slash ? WM_ABORT_ALL : WM_ABORT_TO_STARSTAR;
                     }
-                    if ((matched = dowild(p, text)) != WM_NOMATCH) {
+                    if ((matched = dowild(p, text, depth + 1)) != WM_NOMATCH) {
                         if (!match_slash || matched != WM_ABORT_TO_STARSTAR) return matched;
                     } else if (!match_slash && t_ch == '/') {
                         return WM_ABORT_TO_STARSTAR;
