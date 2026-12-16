@@ -283,8 +283,10 @@ int main() {
         CHECK_EQ(ev::toUtf8(res.value), "OK");
     }
 
-    // 8. Create temporary fixture directory for file walking & grep
-    auto tmp_dir = std::filesystem::temp_directory_path() /
+    // 8. Create temporary fixture directory for file walking & grep. Rooted at
+    // the canonical temp directory: the path gate is asked link-resolved paths
+    // (macOS's temp is under /var, a link to /private/var).
+    auto tmp_dir = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path()) /
                    ("brosearch_api_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directories(tmp_dir);
     std::filesystem::create_directories(tmp_dir / ".git");
