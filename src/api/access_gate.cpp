@@ -13,54 +13,15 @@ struct CanonicalResult {
     bool loop = false;
 };
 
+// The one resolver every library asks the gate with (bronze's
+// resolveAccessPath): symlinks followed component by component, dangling ones
+// too, and `..` taken from the folder actually reached, so `lnk/../x` is
+// checked as the file the kernel opens, never as the text's `x`.
 CanonicalResult canonicalizeUtf8(const std::filesystem::path& p) {
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    fs::path cur = fs::absolute(p, ec);
-    if (ec) cur = p;
-    cur = cur.lexically_normal();
-
-    constexpr int kMaxSymlinkHops = 40;
-    int hops = 0;
-    bool changed = true;
-    while (changed && hops < kMaxSymlinkHops) {
-        changed = false;
-        fs::path acc = cur.root_path();
-        fs::path rel = cur.relative_path();
-        for (auto it = rel.begin(); it != rel.end(); ++it) {
-            acc /= *it;
-            ec.clear();
-            fs::file_status st = fs::symlink_status(acc, ec);
-            if (ec) {
-                for (++it; it != rel.end(); ++it) acc /= *it;
-                cur = acc.lexically_normal();
-                break;
-            }
-            if (fs::is_symlink(st)) {
-                ec.clear();
-                fs::path target = fs::read_symlink(acc, ec);
-                if (ec) {
-                    for (++it; it != rel.end(); ++it) acc /= *it;
-                    cur = acc.lexically_normal();
-                    break;
-                }
-                fs::path next = target.is_absolute() ? target : (acc.parent_path() / target);
-                for (++it; it != rel.end(); ++it) next /= *it;
-                ec.clear();
-                fs::path absNext = fs::absolute(next, ec);
-                cur = (ec ? next : absNext).lexically_normal();
-                ++hops;
-                changed = true;
-                break;
-            }
-        }
-        if (!changed) {
-            cur = acc.lexically_normal();
-        }
-    }
-
-    std::u8string u = cur.u8string();
-    return {std::string(u.begin(), u.end()), changed && hops >= kMaxSymlinkHops};
+    const std::u8string u = p.u8string();
+    ev::ResolvedAccessPath r =
+        ev::resolveAccessPath(std::string_view(reinterpret_cast<const char*>(u.data()), u.size()));
+    return {std::move(r.path), r.loop};
 }
 
 } // namespace

@@ -125,6 +125,24 @@ void runPathGateTests(const fs::path& tmp) {
     r = syncJs("new bro.search.GitignoreMatcher(" + q(src) + ").isIgnored('a.log', false)");
     GCHECK(r == "ok:false", r);
 
+    // `..` after a symlink is the link target's parent, as the kernel takes it:
+    // src/lnk -> docs/inner, so src/lnk/../readme.md is docs/readme.md, not the
+    // src/readme.md its text normalizes to.
+    fs::create_directories(docs / "inner");
+    std::error_code lec;
+    fs::create_directory_symlink(docs / "inner", src / "lnk", lec);
+    if (!lec) {
+        r = syncJs("bro.search.grepSync(" + q(src / "lnk" / ".." / "readme.md") + ", 'Hello').length");
+        GCHECK(r == refusal(docs / "readme.md"), r);
+        r = awaitJs("bro.search.grep(" + q(src / "lnk" / ".." / "readme.md") + ", 'Hello')");
+        GCHECK(r == refusal(docs / "readme.md"), r);
+        r = syncJs("new bro.search.GitignoreMatcher(" + q(src) + ").loadFile(" +
+                   q(src / "lnk" / ".." / "notes.txt") + ")");
+        GCHECK(r == refusal(docs / "notes.txt"), r);
+        fs::remove(src / "lnk", lec);
+    }
+    fs::remove(docs / "inner", lec);
+
     // With the gate removed, nothing asks and everything works as before.
     ev::setAccessGate(nullptr);
     const int before = calls.load();
